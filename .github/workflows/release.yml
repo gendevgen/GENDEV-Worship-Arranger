@@ -6,6 +6,21 @@ on:
       - main
       - master
   workflow_dispatch:
+    inputs:
+      target:
+        description: "Targets to build (resume without rebuilding everything)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - android-only
+          - windows-only
+      reuse_tag:
+        description: "Optional existing Git tag to attach resumed artifacts (e.g. v1.0.0-build.005)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -16,7 +31,7 @@ concurrency:
 
 jobs:
   # ──────────────────────────────────────────────────────────────────────────
-  # 1. AUTOMATIC VERSIONING & UNIQUE GIT TAG
+  # 1. AUTOMATIC VERSIONING & UNIQUE GIT TAG (OR RESUME EXISTING TAG)
   # ──────────────────────────────────────────────────────────────────────────
   prepare-version:
     name: Prepare Version & Unique Git Tag
@@ -33,10 +48,11 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute unique version tag & push tag
+      - name: Compute unique version tag (or reuse existing tag on resume)
         id: version
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REUSE_TAG: ${{ inputs.reuse_tag }}
         run: |
           set -euo pipefail
           if [ ! -f VERSION ]; then
@@ -44,6 +60,20 @@ jobs:
           fi
           BASE_VERSION="$(tr -d '[:space:]' < VERSION)"
           git fetch --tags --force
+
+          if [ -n "${REUSE_TAG}" ]; then
+            if git rev-parse -q --verify "refs/tags/${REUSE_TAG}" >/dev/null 2>&1; then
+              CANDIDATE_TAG="${REUSE_TAG}"
+              BUILD_NUM="$(echo "${REUSE_TAG}" | sed -E 's/.*build\.0*([0-9]+)$/\1/' || echo "000")"
+              echo "Resuming on existing tag: ${CANDIDATE_TAG}"
+              echo "base_version=${BASE_VERSION}" >> "${GITHUB_OUTPUT}"
+              echo "build_number=${BUILD_NUM}" >> "${GITHUB_OUTPUT}"
+              echo "release_tag=${CANDIDATE_TAG}" >> "${GITHUB_OUTPUT}"
+              exit 0
+            else
+              echo "::warning::Requested reuse_tag '${REUSE_TAG}' not found — creating a new unique tag instead."
+            fi
+          fi
 
           LAST_BUILD="$(git tag -l "v${BASE_VERSION}-build.*" \
             | sed -E "s/^v${BASE_VERSION}-build\.0*([0-9]+)$/\1/" \
@@ -106,6 +136,7 @@ jobs:
   build-windows-exe:
     name: Build Windows x64 (Installer EXE + Portable EXE)
     needs: prepare-version
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'windows-only' || inputs.target == ''
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -120,6 +151,11 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
 
       - name: Install frontend dependencies & Tauri CLI v2
         shell: pwsh
@@ -187,6 +223,7 @@ jobs:
   build-android-apk:
     name: Build Android ARM64 (Release APK + Debug APK)
     needs: prepare-version
+    if: github.event_name != 'workflow_dispatch' || inputs.target == 'all' || inputs.target == 'android-only' || inputs.target == ''
     runs-on: ubuntu-latest
     outputs:
       signing_mode: ${{ steps.signing.outputs.signing_mode }}
@@ -210,7 +247,8 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Configure preinstalled Android SDK licenses & NDK
+      - name: Configure preinstalled Android SDK licenses, platforms & NDK
+        id: android_sdk
         run: |
           set -euo pipefail
           SDKMANAGER=""
@@ -231,9 +269,18 @@ jobs:
           mkdir -p "${ANDROID_HOME}/licenses"
           printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n84831b9409646a918e30573bab4c9c91346d8abd\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "${ANDROID_HOME}/licenses/android-sdk-license"
           yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
-          "${SDKMANAGER}" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
 
+          # Preinstall API 34 & 35 + build-tools + NDK 26 (avoids missing SDK platform errors with newer Tauri 2 templates)
+          "${SDKMANAGER}" \
+            "platforms;android-34" \
+            "platforms;android-35" \
+            "build-tools;34.0.0" \
+            "build-tools;35.0.0" \
+            "ndk;26.3.11579264"
+
+          echo "SDKMANAGER=${SDKMANAGER}" >> "${GITHUB_ENV}"
           echo "NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "${GITHUB_ENV}"
           echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/26.3.11579264" >> "${GITHUB_ENV}"
           echo "$(dirname "${SDKMANAGER}")" >> "${GITHUB_PATH}"
           echo "${ANDROID_HOME}/platform-tools" >> "${GITHUB_PATH}"
@@ -242,6 +289,12 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Cache Rust Android build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          key: android-aarch64
 
       - name: Install Linux desktop headers required by Tauri CLI
         run: |
@@ -258,7 +311,7 @@ jobs:
           fi
           npm install --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@^2
 
-      - name: Generate icons, init Android project & patch manifest + Robolectric
+      - name: Generate icons, init Android project, sync SDK & patch manifest + Robolectric
         id: android_init
         run: |
           set -euo pipefail
@@ -270,6 +323,30 @@ jobs:
           fi
 
           node scripts/ci-patch-android.mjs
+
+          # Write explicit local.properties so Gradle always finds SDK & NDK cleanly
+          cat > "src-tauri/gen/android/local.properties" << EOF
+          sdk.dir=${ANDROID_HOME}
+          ndk.dir=${NDK_HOME}
+          EOF
+
+      - name: Ensure detected compileSdk & buildToolsVersion are installed
+        run: |
+          set -euo pipefail
+          CSDK="${{ steps.android_init.outputs.compile_sdk }}"
+          BTOOLS="${{ steps.android_init.outputs.build_tools }}"
+          PACKAGES=""
+          if [ -n "${CSDK}" ] && [ ! -d "${ANDROID_HOME}/platforms/android-${CSDK}" ]; then
+            PACKAGES="${PACKAGES} platforms;android-${CSDK}"
+          fi
+          if [ -n "${BTOOLS}" ] && [ ! -d "${ANDROID_HOME}/build-tools/${BTOOLS}" ]; then
+            PACKAGES="${PACKAGES} build-tools;${BTOOLS}"
+          fi
+          if [ -n "${PACKAGES}" ]; then
+            echo "Installing missing SDK packages requested by Tauri template:${PACKAGES}"
+            yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
+            "${SDKMANAGER}" ${PACKAGES}
+          fi
 
       - name: Setup Gradle CLI matching gradle-wrapper.properties
         uses: gradle/actions/setup-gradle@v4
@@ -328,14 +405,29 @@ jobs:
           storeFile=${GITHUB_WORKSPACE}/${KEYSTORE_FILE}
           EOF
 
-      - name: Build Android Debug APK & Release APK
+      - name: Build Android Debug APK & Release APK (with full diagnostics on failure)
         run: |
           set -euo pipefail
-          npx tauri android build --apk --target aarch64 --debug
-          npx tauri android build --apk --target aarch64
+          # Pre-build frontend once so Tauri Android finds ../dist cleanly
+          npm run build
 
           if [ ! -f "src-tauri/gen/android/gradlew" ] || [ ! -f "src-tauri/gen/android/gradle/wrapper/gradle-wrapper.jar" ]; then
-            (cd src-tauri/gen/android && gradle assembleUniversalDebug assembleUniversalRelease --no-daemon)
+            echo "gradlew missing — building via Gradle CLI with --no-daemon..."
+            (cd src-tauri/gen/android && gradle assembleUniversalDebug assembleUniversalRelease --no-daemon --stacktrace)
+          else
+            echo "Building Android Debug APK via Tauri CLI..."
+            if ! npx tauri android build --apk --target aarch64 --debug --ci --verbose; then
+              echo "::group::Diagnostic Gradle stacktrace (Debug)"
+              (cd src-tauri/gen/android && gradle assembleUniversalDebug --no-daemon --stacktrace || true)
+              echo "::endgroup::"
+              exit 1
+            fi
+
+            echo "Building Android Release APK via Tauri CLI..."
+            if ! npx tauri android build --apk --target aarch64 --ci --verbose; then
+              echo "::warning::Tauri Release build failed — retrying via direct Gradle assembleUniversalRelease..."
+              (cd src-tauri/gen/android && gradle assembleUniversalRelease --no-daemon --stacktrace)
+            fi
           fi
 
       - name: Sign Release APK, package artifacts & generate SHA-256 checksums
@@ -400,29 +492,44 @@ jobs:
           if-no-files-found: error
 
   # ──────────────────────────────────────────────────────────────────────────
-  # 4. SINGLE ATOMIC GITHUB RELEASE (ZERO 422 RACE CONDITION)
+  # 4. RESILIENT ATOMIC GITHUB RELEASE (PUBLISHES ANY SUCCEEDED TARGET!)
   # ──────────────────────────────────────────────────────────────────────────
   publish-release:
     name: Publish Dual EXE & APK GitHub Release
     needs: [prepare-version, build-windows-exe, build-android-apk]
+    if: always() && needs.prepare-version.result == 'success' && (needs.build-windows-exe.result == 'success' || needs.build-android-apk.result == 'success')
     runs-on: ubuntu-latest
     steps:
-      - name: Download Windows EXE artifacts
+      - name: Prepare release staging folder
+        run: mkdir -p dist-release
+
+      - name: Download Windows EXE artifacts (if built)
+        if: needs.build-windows-exe.result == 'success'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: GENDEV-Windows-EXE-${{ needs.prepare-version.outputs.release_tag }}
           path: dist-release
 
-      - name: Download Android APK artifacts
+      - name: Download Android APK artifacts (if built)
+        if: needs.build-android-apk.result == 'success'
+        continue-on-error: true
         uses: actions/download-artifact@v4
         with:
           name: GENDEV-Android-APK-${{ needs.prepare-version.outputs.release_tag }}
           path: dist-release
 
-      - name: List final release assets
-        run: ls -lh dist-release
+      - name: Verify staged release files
+        run: |
+          set -euo pipefail
+          ls -lh dist-release
+          COUNT="$(find dist-release -maxdepth 1 -type f | wc -l)"
+          if [ "${COUNT}" -eq 0 ]; then
+            echo "No release assets were downloaded!" >&2
+            exit 1
+          fi
 
-      - name: Create GitHub Release with EXE, APK & SHA-256 checksums
+      - name: Create or Update GitHub Release with available EXE/APK & SHA-256 checksums
         uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -431,7 +538,9 @@ jobs:
           name: "GENDEV Worship Arranger ${{ needs.prepare-version.outputs.release_tag }}"
           body: |
             ${{ needs.prepare-version.outputs.release_notes }}
-            - **Android Signing Mode**: `${{ needs.build-android-apk.outputs.signing_mode }}` *(fallback `my-upload-key.jks` is generated only when GitHub Secrets are absent and is not a production identity)*
+            - **Windows Build Status**: `${{ needs.build-windows-exe.result }}`
+            - **Android Build Status**: `${{ needs.build-android-apk.result }}`
+            - **Android Signing Mode**: `${{ needs.build-android-apk.outputs.signing_mode || 'skipped_or_failed' }}` *(fallback `my-upload-key.jks` is generated only when GitHub Secrets are absent and is not a production identity)*
           draft: false
           prerelease: false
           files: dist-release/*
