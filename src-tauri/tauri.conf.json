@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "label": "main",
         "title": "GENDEV Worship Arranger",
         "width": 1360,
         "height": 840,

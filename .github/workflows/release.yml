@@ -113,10 +113,10 @@ jobs:
         with:
           ref: ${{ needs.prepare-version.outputs.release_tag }}
 
-      - name: Setup Node.js LTS
+      - name: Setup Node.js 22 LTS
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -126,11 +126,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           if (Test-Path "package-lock.json") {
-            npm ci
+            npm ci --no-audit --no-fund
           } else {
-            npm install --no-audit --no-fund
+            npm install --no-audit --no-fund --legacy-peer-deps
           }
-          npm install --no-save @tauri-apps/cli@^2
+          npm install --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@^2
 
       - name: Sync version into tauri.conf.json & Cargo.toml & generate Tauri icons
         shell: pwsh
@@ -199,10 +199,10 @@ jobs:
         with:
           ref: ${{ needs.prepare-version.outputs.release_tag }}
 
-      - name: Setup Node.js LTS
+      - name: Setup Node.js 22 LTS
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Setup JDK 21 (Temurin)
         uses: actions/setup-java@v4
@@ -252,11 +252,11 @@ jobs:
         run: |
           set -euo pipefail
           if [ -f package-lock.json ]; then
-            npm ci
+            npm ci --no-audit --no-fund
           else
-            npm install --no-audit --no-fund
+            npm install --no-audit --no-fund --legacy-peer-deps
           fi
-          npm install --no-save @tauri-apps/cli@^2
+          npm install --no-save --no-audit --no-fund --legacy-peer-deps @tauri-apps/cli@^2
 
       - name: Generate icons, init Android project & patch manifest + Robolectric
         id: android_init
