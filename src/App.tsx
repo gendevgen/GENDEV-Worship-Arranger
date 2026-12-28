@@ -8,6 +8,7 @@ import {
   ChordRecognitionMode,
   ChordTransitionTiming,
   IntroMode,
+  MelodyInstrument,
   MelodyVariation,
   MidiDeviceInfo,
   NavTab,
@@ -30,6 +31,7 @@ import {
   saveVariations,
 } from './engine/storage';
 import { audioEngine } from './engine/audioEngine';
+import { clearSf2BankCache, LoadedSf2Bank } from './engine/sf2Engine';
 import { midiManager } from './engine/midiEngine';
 import { recognizeChordFromMidi, shouldUseFlats } from './engine/chordEngine';
 import { AppLocale, loadLocale, saveLocale, TRANSLATIONS } from './i18n/translations';
@@ -64,6 +66,9 @@ export default function App() {
   const [chordHistory, setChordHistory] = useState<string[]>([]);
   const [previewingStyleId, setPreviewingStyleId] = useState<string | null>(null);
   const [isHybridPlaying, setIsHybridPlaying] = useState(false);
+  const [loadedSf2Banks, setLoadedSf2Banks] = useState<LoadedSf2Bank[]>([]);
+  const [activeSf2Selection, setActiveSf2Selection] = useState<{ bankId: string; presetIndex: number } | null>(null);
+  const [activeOts, setActiveOts] = useState<1 | 2 | 3 | 4>(1);
 
   const [editorState, setEditorState] = useState<{ open: boolean; song: SongRecord | null }>({
     open: false,
@@ -109,6 +114,13 @@ export default function App() {
     () => styles.find((s) => s.id === activeStyleId) ?? BUILTIN_STYLES[0],
     [styles, activeStyleId]
   );
+
+  const activeSf2Label = useMemo(() => {
+    if (!activeSf2Selection) return null;
+    const bank = loadedSf2Banks.find((b) => b.id === activeSf2Selection.bankId);
+    const preset = bank?.presets.find((p) => p.index === activeSf2Selection.presetIndex);
+    return preset ? preset.name : null;
+  }, [loadedSf2Banks, activeSf2Selection]);
 
   // Refs for real-time callbacks (avoid stale closures in audio scheduler)
   const runtimeRef = useRef(runtime);
@@ -296,7 +308,7 @@ export default function App() {
 
     const isAcmpZone = runtimeRef.current.acmpOn && midi < settingsRef.current.splitPointMidi;
     if (!isAcmpZone) {
-      void audioEngine.playLiveNoteOn(midi, adjustedVel, 'Piano');
+      void audioEngine.playLiveNoteOn(midi, adjustedVel);
     }
 
     const leftHand = Array.from(heldNotesRef.current).filter(
@@ -406,6 +418,56 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const handleSelectOts = useCallback(async (id: 1 | 2 | 3 | 4) => {
+    await ensureAudioReady();
+    const map: Record<1 | 2 | 3 | 4, { voice: MelodyInstrument; reverb: number; chorus: number; melody: number; label: string }> = {
+      1: { voice: 'Piano', reverb: 0.34, chorus: 0.16, melody: 0.9, label: 'OTS 1 · Grand Piano' },
+      2: { voice: 'Electric Piano', reverb: 0.42, chorus: 0.32, melody: 0.92, label: 'OTS 2 · Warm EP' },
+      3: { voice: 'Strings', reverb: 0.56, chorus: 0.44, melody: 0.85, label: 'OTS 3 · Strings' },
+      4: { voice: 'Bells', reverb: 0.62, chorus: 0.38, melody: 0.88, label: 'OTS 4 · Worship Bells' },
+    };
+    const preset = map[id];
+    setActiveOts(id);
+    setActiveSf2Selection(null);
+    audioEngine.setActiveSf2Preset(null, null);
+    audioEngine.setLiveVoice(preset.voice);
+    handleChangeSettings({
+      reverbSend: preset.reverb,
+      chorusSend: preset.chorus,
+      melodyVolume: preset.melody,
+    });
+    showToast(preset.label);
+  }, [ensureAudioReady, handleChangeSettings, showToast]);
+
+  const handleLoadSf2Bank = useCallback((bank: LoadedSf2Bank) => {
+    setLoadedSf2Banks((prev) => [bank, ...prev.filter((b) => b.id !== bank.id)]);
+    if (bank.presets.length > 0) {
+      const first = bank.presets[0];
+      setActiveSf2Selection({ bankId: bank.id, presetIndex: first.index });
+      audioEngine.setActiveSf2Preset(bank, first.index);
+      showToast(
+        locale === 'id'
+          ? `SoundFont "${bank.bankName}" aktif (${bank.presets.length} preset)`
+          : `Loaded SoundFont "${bank.bankName}" (${bank.presets.length} presets)`
+      );
+    }
+  }, [locale, showToast]);
+
+  const handleSelectSf2Preset = useCallback((sel: { bankId: string; presetIndex: number } | null) => {
+    setActiveSf2Selection(sel);
+    if (!sel) {
+      audioEngine.setActiveSf2Preset(null, null);
+      showToast(locale === 'id' ? 'Kembali ke synth worship bawaan' : 'Switched back to built-in synth');
+      return;
+    }
+    const bank = loadedSf2Banks.find((b) => b.id === sel.bankId);
+    if (bank) {
+      audioEngine.setActiveSf2Preset(bank, sel.presetIndex);
+      const preset = bank.presets.find((p) => p.index === sel.presetIndex);
+      if (preset) showToast(`SF2: ${preset.name}`);
+    }
+  }, [loadedSf2Banks, locale, showToast]);
 
   const handleExportBackup = useCallback(() => {
     const payload = buildBackupPayload(songs, styles, variations, settings, soundFonts);
@@ -625,6 +687,9 @@ export default function App() {
               setRuntime((prev) => ({ ...prev, emergencyHold: false, manualOverrideActive: false }));
             }}
             onOpenEditor={() => setEditorState({ open: true, song: activeSong })}
+            activeOts={activeOts}
+            onSelectOts={(id) => { void handleSelectOts(id); }}
+            activeSf2Label={activeSf2Label}
           />
         )}
 
@@ -695,12 +760,28 @@ export default function App() {
               void ensureAudioReady().then(() => audioEngine.auditionAudioTest());
             }}
             soundFonts={soundFonts}
-            onAddSoundFont={(sf) => setSoundFonts((prev) => [sf, ...prev])}
-            onDeleteSoundFont={(id) => setSoundFonts((prev) => prev.filter((s) => s.id !== id))}
+            onAddSoundFont={(sf) => setSoundFonts((prev) => [sf, ...prev.filter((item) => item.id !== sf.id)])}
+            onDeleteSoundFont={(id) => {
+              clearSf2BankCache(id);
+              setSoundFonts((prev) => prev.filter((s) => s.id !== id));
+              setLoadedSf2Banks((prev) => prev.filter((b) => b.id !== id));
+              if (activeSf2Selection?.bankId === id) {
+                setActiveSf2Selection(null);
+                audioEngine.setActiveSf2Preset(null, null);
+              }
+            }}
+            loadedSf2Banks={loadedSf2Banks}
+            activeSf2Selection={activeSf2Selection}
+            onLoadSf2Bank={handleLoadSf2Bank}
+            onSelectSf2Preset={handleSelectSf2Preset}
             onExportBackup={handleExportBackup}
             onImportBackup={handleImportBackup}
             onResetFactory={() => {
               audioEngine.stop();
+              audioEngine.setActiveSf2Preset(null, null);
+              loadedSf2Banks.forEach((b) => clearSf2BankCache(b.id));
+              setLoadedSf2Banks([]);
+              setActiveSf2Selection(null);
               setSongs(INITIAL_SONGS);
               setStyles(BUILTIN_STYLES);
               setVariations(createStarterVariations());

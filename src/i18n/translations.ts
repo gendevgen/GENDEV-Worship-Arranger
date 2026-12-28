@@ -110,6 +110,8 @@ export interface TranslationStrings {
     noLyricsBody: string;
     openEditor: string;
     fontSize: string;
+    otsTitle: string;
+    outputMeter: string;
   };
   keyboard: {
     title: string;
@@ -180,6 +182,10 @@ export interface TranslationStrings {
     soundfontTitle: string;
     soundfontSubtitle: string;
     loadSf2: string;
+    sf2ActivePreset: string;
+    sf2UseBuiltIn: string;
+    sf2InvalidError: string;
+    sf2PresetsLabel: string;
     audioMidiTitle: string;
     audioOutput: string;
     midiInput: string;
@@ -305,6 +311,8 @@ export const TRANSLATIONS: Record<AppLocale, TranslationStrings> = {
       noLyricsBody: 'Add or paste worship lyrics and chords in the Song Editor.',
       openEditor: 'Edit Song',
       fontSize: 'Text Size',
+      otsTitle: 'One Touch Setting (OTS)',
+      outputMeter: 'Output L / R',
     },
     keyboard: {
       title: 'Virtual Keyboard & Chord Detection',
@@ -372,9 +380,13 @@ export const TRANSLATIONS: Record<AppLocale, TranslationStrings> = {
       builtinLibrary: 'Built-in Worship Styles',
       importedLibrary: 'Imported .STY Reports',
       compatibilityReport: 'Compatibility Report',
-      soundfontTitle: 'SoundFont (.sf2) Manager',
-      soundfontSubtitle: 'In-browser audio uses our built-in real-time polyphonic worship synthesizer. Register your licensed .sf2 files here to keep track of desktop FluidSynth presets (no copyrighted files bundled).',
-      loadSf2: 'Register .sf2 File',
+      soundfontTitle: 'SoundFont (.sf2) Sample Engine',
+      soundfontSubtitle: 'Loads RIFF/sfbk SoundFont 2 files natively in memory with lazy 16-bit PCM decoding for live keyboard playback. Falls back to the built-in worship synth when no preset is active.',
+      loadSf2: 'Load .sf2 Bank',
+      sf2ActivePreset: 'Active Live Preset',
+      sf2UseBuiltIn: 'Built-in Synth',
+      sf2InvalidError: 'Failed to parse SoundFont (.sf2):',
+      sf2PresetsLabel: 'Extracted Presets',
       audioMidiTitle: 'Audio Output & MIDI Hardware',
       audioOutput: 'Audio Output Device',
       midiInput: 'MIDI Input Keyboard',
@@ -498,6 +510,8 @@ export const TRANSLATIONS: Record<AppLocale, TranslationStrings> = {
       noLyricsBody: 'Tambahkan atau tempel lirik dan akord di Editor Lagu.',
       openEditor: 'Edit Lagu',
       fontSize: 'Ukuran Teks',
+      otsTitle: 'One Touch Setting (OTS)',
+      outputMeter: 'Output L / R',
     },
     keyboard: {
       title: 'Keyboard Virtual & Deteksi Akord',
@@ -565,9 +579,13 @@ export const TRANSLATIONS: Record<AppLocale, TranslationStrings> = {
       builtinLibrary: 'Style Penyembahan Bawaan',
       importedLibrary: 'Laporan File .STY Terimpor',
       compatibilityReport: 'Laporan Kompatibilitas',
-      soundfontTitle: 'Pengelola SoundFont (.sf2)',
-      soundfontSubtitle: 'Audio di browser memakai synthesizer polifonik worship bawaan. Daftarkan file .sf2 berlisensi Anda di sini untuk referensi preset desktop FluidSynth (tidak menyertakan file berhak cipta).',
-      loadSf2: 'Daftarkan File .sf2',
+      soundfontTitle: 'Mesin Sampel SoundFont (.sf2)',
+      soundfontSubtitle: 'Membaca file SoundFont 2 (RIFF/sfbk) langsung secara lokal dengan dekode PCM 16-bit hemat memori untuk permainan keyboard live. Kembali ke synth worship bawaan bila tidak ada preset aktif.',
+      loadSf2: 'Muat Bank .sf2',
+      sf2ActivePreset: 'Preset Live Aktif',
+      sf2UseBuiltIn: 'Synth Bawaan',
+      sf2InvalidError: 'Gagal membaca SoundFont (.sf2):',
+      sf2PresetsLabel: 'Daftar Preset',
       audioMidiTitle: 'Output Audio & Perangkat MIDI',
       audioOutput: 'Perangkat Output Audio',
       midiInput: 'Keyboard Input MIDI',

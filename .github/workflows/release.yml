@@ -132,18 +132,15 @@ jobs:
           }
           npm install --no-save @tauri-apps/cli@^2
 
-      - name: Sync version into tauri.conf.json & generate Tauri icons
+      - name: Sync version into tauri.conf.json & Cargo.toml & generate Tauri icons
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          node -e "
-            const fs = require('fs');
-            const p = 'src-tauri/tauri.conf.json';
-            const j = JSON.parse(fs.readFileSync(p, 'utf8'));
-            j.version = '${{ needs.prepare-version.outputs.base_version }}';
-            fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n', 'utf8');
-          "
+          node scripts/ci-sync-version.mjs "${{ needs.prepare-version.outputs.base_version }}"
           npx tauri icon src-tauri/app-icon.png
+
+      - name: Run native Rust STY inspector unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
 
       - name: Build Tauri 2 Windows release (NSIS Installer + Portable binary)
         run: npx tauri build --bundles nsis
@@ -249,7 +246,7 @@ jobs:
       - name: Install Linux desktop headers required by Tauri CLI
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils pkg-config libssl-dev
 
       - name: Install frontend dependencies & Tauri CLI v2
         run: |
@@ -265,58 +262,14 @@ jobs:
         id: android_init
         run: |
           set -euo pipefail
-          node -e "
-            const fs = require('fs');
-            const p = 'src-tauri/tauri.conf.json';
-            const j = JSON.parse(fs.readFileSync(p, 'utf8'));
-            j.version = '${{ needs.prepare-version.outputs.base_version }}';
-            fs.writeFileSync(p, JSON.stringify(j, null, 2) + '\n', 'utf8');
-          "
+          node scripts/ci-sync-version.mjs "${{ needs.prepare-version.outputs.base_version }}"
           npx tauri icon src-tauri/app-icon.png
 
           if [ ! -d "src-tauri/gen/android" ]; then
             npx tauri android init --ci
           fi
 
-          # Detect exact Gradle version from gradle-wrapper.properties
-          WRAPPER_PROPS="src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties"
-          GRADLE_VER="8.9"
-          if [ -f "${WRAPPER_PROPS}" ]; then
-            PARSED="$(grep -oE 'gradle-[0-9]+\.[0-9]+(\.[0-9]+)?' "${WRAPPER_PROPS}" | head -n 1 | sed 's/gradle-//' || true)"
-            if [ -n "${PARSED}" ]; then
-              GRADLE_VER="${PARSED}"
-            fi
-          fi
-          echo "gradle_version=${GRADLE_VER}" >> "${GITHUB_OUTPUT}"
-          echo "Detected Gradle wrapper version: ${GRADLE_VER}"
-
-          # Add USB OTG Host, BLE/MIDI, and audio settings permissions
-          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
-          if [ -f "${MANIFEST}" ] && ! grep -q "android.hardware.usb.host" "${MANIFEST}"; then
-            sed -i 's|<application|<uses-feature android:name="android.hardware.usb.host" android:required="false" />\n    <uses-feature android:name="android.software.midi" android:required="false" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application|' "${MANIFEST}"
-          fi
-
-          # Inject Robolectric dependency mirror cleanly inside existing android { } block
-          node -e "
-            const fs = require('fs');
-            const p = 'src-tauri/gen/android/app/build.gradle.kts';
-            if (!fs.existsSync(p)) process.exit(0);
-            let txt = fs.readFileSync(p, 'utf8');
-            if (txt.includes('robolectric.dependency.repo.url')) process.exit(0);
-            const snippet = \`
-    testOptions {
-        unitTests.all {
-            it.systemProperty(\"robolectric.dependency.repo.url\", \"https://maven-central.storage-download.googleapis.com/maven2\")
-        }
-    }
-\`;
-            const idx = txt.indexOf('android {');
-            if (idx !== -1) {
-              txt = txt.slice(0, idx + 'android {'.length) + snippet + txt.slice(idx + 'android {'.length);
-              fs.writeFileSync(p, txt, 'utf8');
-              console.log('Injected Robolectric mirror into existing android {} block.');
-            }
-          "
+          node scripts/ci-patch-android.mjs
 
       - name: Setup Gradle CLI matching gradle-wrapper.properties
         uses: gradle/actions/setup-gradle@v4
@@ -409,17 +362,30 @@ jobs:
           OUT_RELEASE="release-android/GENDEV-Worship-Arranger-${TAG}-android-arm64-release.apk"
 
           cp "${RAW_DEBUG}" "${OUT_DEBUG}"
-          cp "${RAW_RELEASE}" "${OUT_RELEASE}"
 
-          APKSIGNER="${ANDROID_HOME}/build-tools/34.0.0/apksigner"
-          if [ -x "${APKSIGNER}" ]; then
+          ZIPALIGN="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name zipalign -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+
+          if [ -n "${ZIPALIGN}" ] && [ -x "${ZIPALIGN}" ]; then
+            echo "Zipaligning Release APK with ${ZIPALIGN}..."
+            "${ZIPALIGN}" -f -p 4 "${RAW_RELEASE}" "${OUT_RELEASE}"
+          else
+            echo "::warning::zipalign not found under ${ANDROID_HOME}/build-tools — copying raw release APK."
+            cp "${RAW_RELEASE}" "${OUT_RELEASE}"
+          fi
+
+          if [ -n "${APKSIGNER}" ] && [ -x "${APKSIGNER}" ]; then
+            echo "Signing Release APK with ${APKSIGNER}..."
             "${APKSIGNER}" sign \
               --ks "${KEYSTORE_PATH}" \
               --ks-key-alias "${KEY_ALIAS}" \
               --ks-pass "pass:${STORE_PASS}" \
               --key-pass "pass:${KEY_PASS}" \
               "${OUT_RELEASE}"
-            "${APKSIGNER}" verify "${OUT_RELEASE}"
+            "${APKSIGNER}" verify --verbose "${OUT_RELEASE}"
+          else
+            echo "apksigner not found under ${ANDROID_HOME}/build-tools!" >&2
+            exit 1
           fi
 
           (cd release-android && sha256sum "$(basename "${OUT_DEBUG}")" > "$(basename "${OUT_DEBUG}").sha256")

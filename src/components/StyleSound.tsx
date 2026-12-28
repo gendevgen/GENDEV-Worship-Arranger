@@ -21,6 +21,7 @@ import {
 } from '../types/music';
 import { parseYamahaStyBuffer, yamahaStyleAdapter } from '../engine/yamahaParser';
 import { buildTestYamahaStyFixture } from '../engine/styFixture';
+import { LoadedSf2Bank, parseSf2Buffer } from '../engine/sf2Engine';
 import { StyleDiagnosticsModal } from './StyleDiagnosticsModal';
 import { AppLocale, TranslationStrings } from '../i18n/translations';
 import { emptyPattern } from '../data/defaults';
@@ -44,6 +45,10 @@ interface StyleSoundProps {
   soundFonts: SoundFontMeta[];
   onAddSoundFont: (sf: SoundFontMeta) => void;
   onDeleteSoundFont: (id: string) => void;
+  loadedSf2Banks: LoadedSf2Bank[];
+  activeSf2Selection: { bankId: string; presetIndex: number } | null;
+  onLoadSf2Bank: (bank: LoadedSf2Bank) => void;
+  onSelectSf2Preset: (sel: { bankId: string; presetIndex: number } | null) => void;
   onExportBackup: () => void;
   onImportBackup: (jsonText: string) => void;
   onResetFactory: () => void;
@@ -73,6 +78,10 @@ export function StyleSound({
   soundFonts,
   onAddSoundFont,
   onDeleteSoundFont,
+  loadedSf2Banks,
+  activeSf2Selection,
+  onLoadSf2Bank,
+  onSelectSf2Preset,
   onExportBackup,
   onImportBackup,
   onResetFactory,
@@ -80,6 +89,7 @@ export function StyleSound({
   const [selectedReport, setSelectedReport] = useState<YamahaParseReport | null>(null);
   const [diagnosticsStyle, setDiagnosticsStyle] = useState<WorshipStyle | null>(null);
   const [outputs, setOutputs] = useState<AudioOutputDevice[]>([]);
+  const [sf2Error, setSf2Error] = useState<string | null>(null);
   const styInputRef = useRef<HTMLInputElement | null>(null);
   const sf2InputRef = useRef<HTMLInputElement | null>(null);
   const backupRef = useRef<HTMLInputElement | null>(null);
@@ -151,18 +161,29 @@ export function StyleSound({
     importStyFromBuffer('GENDEV_Test_Worship_SFF1.sty', buffer);
   };
 
-  const handleSf2File = (e: ChangeEvent<HTMLInputElement>) => {
+  const handleSf2File = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const meta: SoundFontMeta = {
-      id: `sf2_${Date.now()}`,
-      name: file.name,
-      sizeBytes: file.size,
-      presetSummary: 'Registered for desktop FluidSynth reference',
-      loadedAt: new Date().toISOString(),
-      status: 'metadata_only',
-    };
-    onAddSoundFont(meta);
+    setSf2Error(null);
+    try {
+      const buffer = await file.arrayBuffer();
+      const bank = parseSf2Buffer(file.name, buffer);
+      onLoadSf2Bank(bank);
+      const meta: SoundFontMeta = {
+        id: bank.id,
+        name: file.name,
+        bankName: bank.bankName,
+        presetCount: bank.presets.length,
+        sizeBytes: file.size,
+        presetSummary: `${bank.presets.length} presets · ${bank.samples.length} PCM samples`,
+        loadedAt: new Date().toISOString(),
+        status: 'loaded_pcm',
+      };
+      onAddSoundFont(meta);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setSf2Error(`${t.styles.sf2InvalidError} ${message}`);
+    }
     e.target.value = '';
   };
 
@@ -612,12 +633,65 @@ export function StyleSound({
                 </button>
               </div>
 
+              {sf2Error && (
+                <div className="text-xs text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded px-3 py-2">
+                  {sf2Error}
+                </div>
+              )}
+
+              {/* Live SF2 Preset Bank Selector */}
+              {loadedSf2Banks.length > 0 && (
+                <div className="space-y-2.5 pt-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-[#d5d9e6]">{t.styles.sf2ActivePreset}</span>
+                    {activeSf2Selection && (
+                      <button
+                        type="button"
+                        onClick={() => onSelectSf2Preset(null)}
+                        className="text-[11px] text-[#a491ff] hover:text-white cursor-pointer"
+                      >
+                        {t.styles.sf2UseBuiltIn}
+                      </button>
+                    )}
+                  </div>
+                  <select
+                    value={
+                      activeSf2Selection
+                        ? `${activeSf2Selection.bankId}::${activeSf2Selection.presetIndex}`
+                        : ''
+                    }
+                    onChange={(e) => {
+                      if (!e.target.value) {
+                        onSelectSf2Preset(null);
+                        return;
+                      }
+                      const [bankId, pIdxStr] = e.target.value.split('::');
+                      onSelectSf2Preset({ bankId, presetIndex: parseInt(pIdxStr, 10) });
+                    }}
+                    className="w-full bg-[#1a1d26] border border-[#2a2f3e] rounded px-3 py-2 text-xs text-white outline-none focus:border-[#7c5cff]"
+                  >
+                    <option value="">{t.styles.sf2UseBuiltIn}</option>
+                    {loadedSf2Banks.map((bank) => (
+                      <optgroup key={bank.id} label={`${bank.bankName} (${bank.presets.length})`}>
+                        {bank.presets.slice(0, 128).map((p) => (
+                          <option key={`${bank.id}::${p.index}`} value={`${bank.id}::${p.index}`}>
+                            {String(p.bank).padStart(3, '0')}:{String(p.program).padStart(3, '0')} — {p.name}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               {soundFonts.length > 0 && (
                 <div className="divide-y divide-[#1f2330] border border-[#222633] rounded-md bg-[#0f1116]">
                   {soundFonts.map((sf) => (
                     <div key={sf.id} className="px-3 py-2.5 flex items-center justify-between gap-3">
                       <div className="min-w-0">
-                        <div className="text-xs font-medium text-white truncate">{sf.name}</div>
+                        <div className="text-xs font-medium text-white truncate">
+                          {sf.bankName || sf.name}
+                        </div>
                         <div className="text-[11px] text-[#8890a7] font-mono-num">
                           {formatBytes(sf.sizeBytes)} · {sf.presetSummary}
                         </div>

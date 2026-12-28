@@ -1,4 +1,7 @@
+mod sty_inspector;
+
 use serde::Serialize;
+use sty_inspector::{inspect_yamaha_sty_bytes, NativeStyInspection};
 
 #[derive(Serialize)]
 struct RuntimePlatformInfo {
@@ -7,7 +10,6 @@ struct RuntimePlatformInfo {
     recommended_audio_backend: &'static str,
 }
 
-/// Exposes native target details so the UI can report accurate platform audio backend info.
 #[tauri::command]
 fn get_runtime_platform_info() -> RuntimePlatformInfo {
     #[cfg(target_os = "android")]
@@ -36,10 +38,18 @@ fn get_runtime_platform_info() -> RuntimePlatformInfo {
     }
 }
 
+#[tauri::command]
+fn inspect_sty_binary(bytes: Vec<u8>) -> NativeStyInspection {
+    inspect_yamaha_sty_bytes(&bytes)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![get_runtime_platform_info])
+        .invoke_handler(tauri::generate_handler![
+            get_runtime_platform_info,
+            inspect_sty_binary
+        ])
         .run(tauri::generate_context!())
         .expect("error while running GENDEV Worship Arranger");
 }

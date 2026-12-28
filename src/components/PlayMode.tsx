@@ -24,8 +24,20 @@ import {
   WorshipStyle,
 } from '../types/music';
 import { transposeChordSymbol } from '../engine/chordEngine';
+import { audioEngine } from '../engine/audioEngine';
 import { TranslationStrings } from '../i18n/translations';
 import { VirtualKeyboard } from './VirtualKeyboard';
+
+export const OTS_PRESETS: Array<{
+  id: 1 | 2 | 3 | 4;
+  label: string;
+  voiceLabel: string;
+}> = [
+  { id: 1, label: 'OTS 1', voiceLabel: 'Grand Piano' },
+  { id: 2, label: 'OTS 2', voiceLabel: 'Warm EP' },
+  { id: 3, label: 'OTS 3', voiceLabel: 'Strings' },
+  { id: 4, label: 'OTS 4', voiceLabel: 'Bells' },
+];
 
 interface PlayModeProps {
   t: TranslationStrings;
@@ -61,6 +73,9 @@ interface PlayModeProps {
   onTriggerChord: (symbol: string) => void;
   onClearHold: () => void;
   onOpenEditor: () => void;
+  activeOts: 1 | 2 | 3 | 4;
+  onSelectOts: (id: 1 | 2 | 3 | 4) => void;
+  activeSf2Label: string | null;
 }
 
 const INTRO_BUTTONS: Array<{ id: ArrangerSectionId; label: string }> = [
@@ -116,6 +131,9 @@ export function PlayMode({
   onTriggerChord,
   onClearHold,
   onOpenEditor,
+  activeOts,
+  onSelectOts,
+  activeSf2Label,
 }: PlayModeProps) {
   const [showKeyboard, setShowKeyboard] = useState(true);
   const [showMixer, setShowMixer] = useState(false);
@@ -123,8 +141,29 @@ export function PlayMode({
   const [fontSize, setFontSize] = useState<'md' | 'lg' | 'xl'>('lg');
   const [activeSectionIdx, setActiveSectionIdx] = useState(0);
   const [cueIndex, setCueIndex] = useState(0);
+  const [levels, setLevels] = useState<{ left: number; right: number; peak: number }>({
+    left: 0,
+    right: 0,
+    peak: 0,
+  });
 
   const sectionRefs = useRef<Array<HTMLDivElement | null>>([]);
+
+  useEffect(() => {
+    let rafId = 0;
+    const poll = () => {
+      const next = audioEngine.getOutputLevels();
+      setLevels((prev) => {
+        if (Math.abs(prev.left - next.left) < 0.008 && Math.abs(prev.right - next.right) < 0.008) {
+          return prev;
+        }
+        return next;
+      });
+      rafId = window.requestAnimationFrame(poll);
+    };
+    rafId = window.requestAnimationFrame(poll);
+    return () => window.cancelAnimationFrame(rafId);
+  }, []);
 
   // Flatten chord cues for manual operator advancement
   const allCues = useMemo(() => {
@@ -812,6 +851,69 @@ export function PlayMode({
                 <Lock className="w-3 h-3" />
                 <span>{t.play.emergencyHold}</span>
               </button>
+            </div>
+          </div>
+
+          <div className="h-px bg-[#222633]" />
+
+          {/* One Touch Setting (OTS 1-4) */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-[#c8cde0]">{t.play.otsTitle}</span>
+              {activeSf2Label && (
+                <span className="text-[10px] font-mono-num text-emerald-300 truncate max-w-[130px]" title={activeSf2Label}>
+                  SF2: {activeSf2Label}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {OTS_PRESETS.map((ots) => (
+                <button
+                  key={ots.id}
+                  type="button"
+                  onClick={() => onSelectOts(ots.id)}
+                  className={`py-1.5 px-1 rounded border text-center transition-colors cursor-pointer ${
+                    activeOts === ots.id && !activeSf2Label
+                      ? 'bg-[#7c5cff] border-[#7c5cff] text-white'
+                      : 'bg-[#1a1d26] border-[#262a36] text-[#c8cde0] hover:bg-[#222633]'
+                  }`}
+                >
+                  <div className="text-[11px] font-semibold leading-tight">{ots.label}</div>
+                  <div className="text-[9px] opacity-80 truncate">{ots.voiceLabel}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Real Stereo Output Level Meter (AnalyserNode) */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-[11px]">
+              <span className="text-[#8d95ac]">{t.play.outputMeter}</span>
+              <span className="font-mono-num text-[#9aa1b4]">
+                {levels.peak > 0.005 ? `${Math.round(20 * Math.log10(levels.peak))} dB` : '-∞ dB'}
+              </span>
+            </div>
+            <div className="space-y-1 bg-[#0e1015] border border-[#222633] rounded p-1.5">
+              {([
+                ['L', levels.left],
+                ['R', levels.right],
+              ] as const).map(([ch, val]) => (
+                <div key={ch} className="flex items-center gap-1.5">
+                  <span className="text-[9px] font-mono-num text-[#6e768d] w-2">{ch}</span>
+                  <div className="flex-1 h-1.5 bg-[#1b1f2b] rounded-sm overflow-hidden">
+                    <div
+                      className={`h-full transition-[width] duration-75 ${
+                        val > 0.88
+                          ? 'bg-rose-500'
+                          : val > 0.65
+                          ? 'bg-amber-400'
+                          : 'bg-emerald-400'
+                      }`}
+                      style={{ width: `${Math.round(val * 100)}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
             </div>
           </div>
 

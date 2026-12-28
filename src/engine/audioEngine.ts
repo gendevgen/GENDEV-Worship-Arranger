@@ -11,6 +11,11 @@ import {
 import { chordToMidiNotes } from './chordEngine';
 import { convertStyleNote } from './chordConversion';
 import { createDefaultCasmRule, ParsedStyleModel } from './styleAdapter';
+import {
+  findSf2Zone,
+  getDecodedSf2Buffer,
+  LoadedSf2Bank,
+} from './sf2Engine';
 
 function midiToFreq(midi: number): number {
   return 440 * Math.pow(2, (midi - 69) / 12);
@@ -70,8 +75,15 @@ class WorshipAudioEngine {
   private chorusSendGain: GainNode | null = null;
   private chorusDelay: DelayNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private analyserL: AnalyserNode | null = null;
+  private analyserR: AnalyserNode | null = null;
+  private meterBufL = new Float32Array(256);
+  private meterBufR = new Float32Array(256);
 
   private activeLiveVoices = new Map<number, { stop: () => void }>();
+  private liveVoice: MelodyInstrument = 'Piano';
+  private activeSf2Bank: LoadedSf2Bank | null = null;
+  private activeSf2PresetIndex: number | null = null;
 
   // Scheduler state
   private timerId: number | null = null;
@@ -156,6 +168,20 @@ class WorshipAudioEngine {
 
       this.masterGain.connect(compressor);
       compressor.connect(this.ctx.destination);
+
+      // Real stereo output metering via ChannelSplitterNode + dual AnalyserNodes
+      const splitter = this.ctx.createChannelSplitter(2);
+      this.analyserL = this.ctx.createAnalyser();
+      this.analyserR = this.ctx.createAnalyser();
+      this.analyserL.fftSize = 256;
+      this.analyserR.fftSize = 256;
+      this.analyserL.smoothingTimeConstant = 0.72;
+      this.analyserR.smoothingTimeConstant = 0.72;
+      this.meterBufL = new Float32Array(this.analyserL.fftSize);
+      this.meterBufR = new Float32Array(this.analyserR.fftSize);
+      compressor.connect(splitter);
+      splitter.connect(this.analyserL, 0);
+      splitter.connect(this.analyserR, 1);
     }
 
     if (this.ctx.state === 'suspended') {
@@ -257,6 +283,44 @@ class WorshipAudioEngine {
 
   public getIsPlaying(): boolean {
     return this.isPlaying;
+  }
+
+  public setLiveVoice(voice: MelodyInstrument): void {
+    this.liveVoice = voice;
+  }
+
+  public setActiveSf2Preset(bank: LoadedSf2Bank | null, presetIndex: number | null): void {
+    this.activeSf2Bank = bank;
+    this.activeSf2PresetIndex = presetIndex;
+  }
+
+  public getActiveSf2Info(): { bankName: string; presetName: string } | null {
+    if (!this.activeSf2Bank || this.activeSf2PresetIndex === null) return null;
+    const p = this.activeSf2Bank.presets.find((item) => item.index === this.activeSf2PresetIndex);
+    if (!p) return null;
+    return { bankName: this.activeSf2Bank.bankName, presetName: p.name };
+  }
+
+  /** Reads real time-domain output peaks (0..1) from the master stereo AnalyserNodes. */
+  public getOutputLevels(): { left: number; right: number; peak: number } {
+    if (!this.analyserL || !this.analyserR || !this.ctx || this.ctx.state !== 'running') {
+      return { left: 0, right: 0, peak: 0 };
+    }
+    this.analyserL.getFloatTimeDomainData(this.meterBufL);
+    this.analyserR.getFloatTimeDomainData(this.meterBufR);
+    let maxL = 0;
+    let maxR = 0;
+    for (let i = 0; i < this.meterBufL.length; i += 1) {
+      const al = Math.abs(this.meterBufL[i]);
+      if (al > maxL) maxL = al;
+    }
+    for (let i = 0; i < this.meterBufR.length; i += 1) {
+      const ar = Math.abs(this.meterBufR[i]);
+      if (ar > maxR) maxR = ar;
+    }
+    const left = Math.min(1, maxL * 1.35);
+    const right = Math.min(1, maxR * 1.35);
+    return { left, right, peak: Math.max(left, right) };
   }
 
   public async start(initialSection?: ArrangerSectionId, hybridVariation?: MelodyVariation | null): Promise<void> {
@@ -510,28 +574,85 @@ class WorshipAudioEngine {
     }
   }
 
-  public async playLiveNoteOn(midiNote: number, velocity = 0.85, instrument: MelodyInstrument = 'Piano'): Promise<void> {
+  public async playLiveNoteOn(midiNote: number, velocity = 0.85, instrument?: MelodyInstrument): Promise<void> {
     await this.ensureContext();
     if (!this.ctx || !this.melodyGain) return;
     this.playLiveNoteOff(midiNote);
 
-    const freq = midiToFreq(midiNote);
+    const activeVoice = instrument ?? this.liveVoice;
     const now = this.ctx.currentTime;
+
+    // Try real loaded SoundFont 2 (.sf2) sample playback first
+    if (this.activeSf2Bank && this.activeSf2PresetIndex !== null) {
+      const vel127 = Math.max(1, Math.min(127, Math.round(velocity * 127)));
+      const zone = findSf2Zone(this.activeSf2Bank, this.activeSf2PresetIndex, midiNote, vel127);
+      if (zone) {
+        const buffer = getDecodedSf2Buffer(this.ctx, this.activeSf2Bank, zone);
+        if (buffer) {
+          const src = this.ctx.createBufferSource();
+          src.buffer = buffer;
+          const semitoneDiff = midiNote - zone.rootKey + zone.coarseTune + zone.fineTune / 100;
+          src.playbackRate.setValueAtTime(Math.pow(2, semitoneDiff / 12), now);
+          if (zone.loopEnabled) {
+            src.loop = true;
+            src.loopStart = (zone.sample.startLoop - zone.sample.start) / zone.sample.sampleRate;
+            src.loopEnd = (zone.sample.endLoop - zone.sample.start) / zone.sample.sampleRate;
+          }
+
+          const env = this.ctx.createGain();
+          env.gain.setValueAtTime(0.0001, now);
+          const atk = Math.min(0.35, Math.max(0.004, zone.attackSec));
+          env.gain.linearRampToValueAtTime(Math.max(0.05, velocity * 0.65), now + atk);
+
+          src.connect(env);
+          env.connect(this.melodyGain);
+          src.start(now);
+
+          const rel = Math.max(0.08, Math.min(1.8, zone.releaseSec));
+          this.activeLiveVoices.set(midiNote, {
+            stop: () => {
+              if (!this.ctx) return;
+              const t = this.ctx.currentTime;
+              env.gain.cancelScheduledValues(t);
+              env.gain.setValueAtTime(Math.max(0.0001, env.gain.value), t);
+              env.gain.exponentialRampToValueAtTime(0.0001, t + rel);
+              try {
+                src.stop(t + rel + 0.04);
+              } catch {
+                // already stopped
+              }
+            },
+          });
+          return;
+        }
+      }
+    }
+
+    const freq = midiToFreq(midiNote);
     const osc1 = this.ctx.createOscillator();
     const osc2 = this.ctx.createOscillator();
     const filter = this.ctx.createBiquadFilter();
     const env = this.ctx.createGain();
 
-    if (instrument === 'Electric Piano') {
+    if (activeVoice === 'Electric Piano') {
       osc1.type = 'sine';
       osc2.type = 'triangle';
       osc2.frequency.setValueAtTime(freq * 2, now);
       filter.frequency.setValueAtTime(2400, now);
-    } else if (instrument === 'Pad' || instrument === 'Strings') {
+    } else if (activeVoice === 'Pad' || activeVoice === 'Strings') {
       osc1.type = 'sawtooth';
       osc2.type = 'triangle';
       osc2.detune.value = 7;
       filter.frequency.setValueAtTime(1100, now);
+    } else if (activeVoice === 'Bells') {
+      osc1.type = 'sine';
+      osc2.type = 'sine';
+      osc2.frequency.setValueAtTime(freq * 3, now);
+      filter.frequency.setValueAtTime(4600, now);
+    } else if (activeVoice === 'Flute') {
+      osc1.type = 'sine';
+      osc2.type = 'triangle';
+      filter.frequency.setValueAtTime(2100, now);
     } else {
       osc1.type = 'triangle';
       osc2.type = 'sawtooth';
@@ -541,14 +662,14 @@ class WorshipAudioEngine {
     }
 
     osc1.frequency.setValueAtTime(freq, now);
-    if (instrument !== 'Electric Piano') osc2.frequency.setValueAtTime(freq, now);
+    if (activeVoice !== 'Electric Piano' && activeVoice !== 'Bells') osc2.frequency.setValueAtTime(freq, now);
 
     const osc2Mix = this.ctx.createGain();
     osc2Mix.gain.value = 0.24;
 
     filter.type = 'lowpass';
     env.gain.setValueAtTime(0.0001, now);
-    const attack = instrument === 'Pad' || instrument === 'Strings' ? 0.16 : 0.008;
+    const attack = activeVoice === 'Pad' || activeVoice === 'Strings' ? 0.16 : activeVoice === 'Flute' ? 0.05 : 0.008;
     env.gain.linearRampToValueAtTime(Math.max(0.05, velocity * 0.28), now + attack);
     env.gain.exponentialRampToValueAtTime(Math.max(0.02, velocity * 0.14), now + 1.2);
 

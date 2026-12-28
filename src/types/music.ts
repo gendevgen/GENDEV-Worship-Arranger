@@ -212,10 +212,12 @@ export interface MelodyVariation {
 export interface SoundFontMeta {
   id: string;
   name: string;
+  bankName?: string;
+  presetCount?: number;
   sizeBytes: number;
   presetSummary: string;
   loadedAt: string;
-  status: 'metadata_only';
+  status: 'loaded_pcm' | 'metadata_only';
 }
 
 export interface AudioSettings {
