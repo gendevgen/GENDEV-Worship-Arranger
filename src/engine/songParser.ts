@@ -127,8 +127,63 @@ export interface SmartParseResult {
   progression: ProgressionSlot[];
 }
 
+const CHORD_TOKEN_SRC = '[A-G][#b]?(?:maj7|maj9|maj|min7|min|m7|m9|m6|m11|m|dim7|dim|aug|sus4|sus2|sus|add9|add2|6|7|9|11|13)?(?:/[A-G][#b]?)?';
+
+/**
+ * Reconstructs line breaks when chords-above-lyrics text was collapsed onto a single line
+ * (e.g. copied from WhatsApp / web pages where `<br>` was stripped):
+ *   "C            CMalam kudus, sunyi senyapG     CDunia terlelap"
+ * becomes alternating chord and lyric lines with exact original column spacing preserved.
+ */
+function normalizeCollapsedChordText(rawInput: string): string {
+  const normalized = rawInput.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const out: string[] = [];
+
+  for (const line of lines) {
+    // Skip bracketed inline/ChordPro lines or short normal lines
+    if (line.includes('[') || line.includes('{') || line.length < 30 || !/\s{2,}/.test(line)) {
+      out.push(line);
+      continue;
+    }
+
+    // Check if the line really has glued chord->Lyric transitions (e.g. "CMalam", "D7Anak")
+    // AND lowercase->Chord transitions (e.g. "senyapG     CDunia").
+    const gluedStartRe = new RegExp(`(^|\\s{2,})(${CHORD_TOKEN_SRC})([A-Z][a-z])`, 'g');
+    const gluedEndRe = new RegExp(`([a-z'’.,!?])(${CHORD_TOKEN_SRC})(\\s{2,}|$)`, 'g');
+    const startHits = line.match(gluedStartRe)?.length ?? 0;
+    const endHits = line.match(gluedEndRe)?.length ?? 0;
+
+    if (startHits >= 1 && (endHits >= 1 || startHits >= 2)) {
+      let split = line;
+      // 1. Break BEFORE a chord glued to the end of a lyric word (e.g. "senyapG     C" -> "senyap\nG     C")
+      split = split.replace(
+        new RegExp(`([a-z'’.,!?])(${CHORD_TOKEN_SRC})(?=\\s{2,}|$)`, 'g'),
+        (full, prevChar: string, chordCand: string) => {
+          return parseChordSymbol(chordCand) ? `${prevChar}\n${chordCand}` : full;
+        }
+      );
+      // 2. Break BETWEEN a chord at the end of a chord run and a capitalized lyric word (e.g. "CMalam" -> "C\nMalam", "D7Anak" -> "D7\nAnak")
+      split = split.replace(
+        new RegExp(`(${CHORD_TOKEN_SRC})([A-Z][a-z])`, 'g'),
+        (full, chordCand: string, lyricStart: string, offset: number, src: string) => {
+          // Only split when preceded by start-of-line, newline, or whitespace (so normal words like "Ambil" stay intact)
+          const before = offset === 0 ? '' : src[offset - 1];
+          const okBefore = offset === 0 || before === '\n' || before === ' ' || before === '\t';
+          return okBefore && parseChordSymbol(chordCand) ? `${chordCand}\n${lyricStart}` : full;
+        }
+      );
+      out.push(...split.split('\n'));
+    } else {
+      out.push(line);
+    }
+  }
+
+  return out.join('\n');
+}
+
 export function parseSmartLyricsAndChords(rawInput: string): SmartParseResult {
-  const rawLines = rawInput.replace(/\r\n/g, '\n').split('\n');
+  const rawLines = normalizeCollapsedChordText(rawInput).split('\n');
   let title: string | undefined;
   let key: string | undefined;
   let tempo: number | undefined;
