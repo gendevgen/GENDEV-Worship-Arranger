@@ -1,0 +1,417 @@
+name: "GENDEV Worship Arranger — Dual EXE & APK Automated Release"
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: gendev-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # ──────────────────────────────────────────────────────────────────────────
+  # 1. AUTOMATIC VERSIONING & UNIQUE GIT TAG
+  # ──────────────────────────────────────────────────────────────────────────
+  prepare-version:
+    name: Prepare Version & Unique Git Tag
+    runs-on: ubuntu-latest
+    outputs:
+      base_version: ${{ steps.version.outputs.base_version }}
+      build_number: ${{ steps.version.outputs.build_number }}
+      release_tag: ${{ steps.version.outputs.release_tag }}
+      release_notes: ${{ steps.notes.outputs.release_notes }}
+    steps:
+      - name: Checkout repository with full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute unique version tag & push tag
+        id: version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ ! -f VERSION ]; then
+            echo "1.0.0" > VERSION
+          fi
+          BASE_VERSION="$(tr -d '[:space:]' < VERSION)"
+          git fetch --tags --force
+
+          # Find highest existing build number for v<BASE_VERSION>-build.NNN
+          LAST_BUILD="$(git tag -l "v${BASE_VERSION}-build.*" \
+            | sed -E "s/^v${BASE_VERSION}-build\.0*([0-9]+)$/\1/" \
+            | sort -n \
+            | tail -n 1 || true)"
+
+          if [ -z "${LAST_BUILD}" ]; then
+            NEXT_NUM=1
+          else
+            NEXT_NUM=$((LAST_BUILD + 1))
+          fi
+
+          # Guarantee uniqueness even if a tag was created concurrently
+          while true; do
+            BUILD_NUM="$(printf '%03d' "${NEXT_NUM}")"
+            CANDIDATE_TAG="v${BASE_VERSION}-build.${BUILD_NUM}"
+            if ! git rev-parse -q --verify "refs/tags/${CANDIDATE_TAG}" >/dev/null 2>&1; then
+              break
+            fi
+            NEXT_NUM=$((NEXT_NUM + 1))
+          done
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git tag -a "${CANDIDATE_TAG}" -m "Automated release ${CANDIDATE_TAG}"; then
+            echo "Failed to create local git tag ${CANDIDATE_TAG}" >&2
+            exit 1
+          fi
+          if ! git push origin "${CANDIDATE_TAG}"; then
+            echo "Failed to push git tag ${CANDIDATE_TAG}" >&2
+            exit 1
+          fi
+
+          echo "base_version=${BASE_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "build_number=${BUILD_NUM}" >> "${GITHUB_OUTPUT}"
+          echo "release_tag=${CANDIDATE_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "Created and pushed unique tag: ${CANDIDATE_TAG}"
+
+      - name: Generate release notes
+        id: notes
+        run: |
+          set -euo pipefail
+          PREV_TAG="$(git tag -l 'v*-build.*' --sort=-v:refname | sed -n '2p' || true)"
+          {
+            echo "release_notes<<EOF"
+            echo "## GENDEV Worship Arranger ${{ steps.version.outputs.release_tag }}"
+            echo ""
+            echo "- **Version**: \`${{ steps.version.outputs.base_version }}\`"
+            echo "- **Build Number**: \`${{ steps.version.outputs.build_number }}\`"
+            echo "- **Targets**: Windows x64 (NSIS Installer EXE + Portable EXE) & Android ARM64 (Release APK + Debug APK)"
+            echo "- **Integrity**: SHA-256 checksum files (\`.sha256\`) attached for every artifact"
+            echo ""
+            echo "### Changes"
+            if [ -n "${PREV_TAG}" ]; then
+              git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" -n 20
+            else
+              git log --pretty=format:"- %s (%h)" -n 10
+            fi
+            echo ""
+            echo "EOF"
+          } >> "${GITHUB_OUTPUT}"
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 2. WINDOWS DESKTOP EXE BUILD (DEFAULT PRIMARY TARGET)
+  # ──────────────────────────────────────────────────────────────────────────
+  build-windows-exe:
+    name: Build Windows x64 (Installer EXE + Portable EXE)
+    needs: prepare-version
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-version.outputs.release_tag }}
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Tauri CLI v2
+        run: npm install --no-save @tauri-apps/cli@^2
+
+      - name: Sync version into tauri.conf.json
+        shell: pwsh
+        run: |
+          $confPath = "src-tauri/tauri.conf.json"
+          $json = Get-Content $confPath -Raw | ConvertFrom-Json
+          $json.version = "${{ needs.prepare-version.outputs.base_version }}"
+          $json | ConvertTo-Json -Depth 12 | Set-Content $confPath -Encoding UTF8
+
+      - name: Build Tauri 2 Windows release (NSIS Installer + Portable binary)
+        run: npx tauri build --bundles nsis
+
+      - name: Package named EXE artifacts & SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = "${{ needs.prepare-version.outputs.release_tag }}"
+          New-Item -ItemType Directory -Force -Path "release-windows" | Out-Null
+
+          $portableSrc = "src-tauri/target/release/gendev-worship-arranger.exe"
+          if (-not (Test-Path $portableSrc)) {
+            throw "Portable EXE not found at $portableSrc"
+          }
+          $portableDst = "release-windows/GENDEV-Worship-Arranger-$tag-win-x64-portable.exe"
+          Copy-Item $portableSrc $portableDst -Force
+
+          $installerSrc = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" | Select-Object -First 1
+          if (-not $installerSrc) {
+            throw "NSIS Installer EXE not found under src-tauri/target/release/bundle/nsis/"
+          }
+          $installerDst = "release-windows/GENDEV-Worship-Arranger-$tag-win-x64-setup.exe"
+          Copy-Item $installerSrc.FullName $installerDst -Force
+
+          foreach ($f in @($portableDst, $installerDst)) {
+            $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLower()
+            $name = Split-Path $f -Leaf
+            "$hash  $name" | Set-Content "$f.sha256" -Encoding ASCII
+          }
+
+          Get-ChildItem "release-windows"
+
+      - name: Upload Windows EXE artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GENDEV-Windows-EXE-${{ needs.prepare-version.outputs.release_tag }}
+          path: release-windows/*
+          if-no-files-found: error
+
+      - name: Publish Windows EXE artifacts to GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.prepare-version.outputs.release_tag }}
+          name: "GENDEV Worship Arranger ${{ needs.prepare-version.outputs.release_tag }}"
+          body: ${{ needs.prepare-version.outputs.release_notes }}
+          draft: false
+          prerelease: false
+          files: release-windows/*
+
+  # ──────────────────────────────────────────────────────────────────────────
+  # 3. ANDROID APK BUILD (EXPLICITLY REQUESTED COMPACT MOBILE TARGET)
+  # ──────────────────────────────────────────────────────────────────────────
+  build-android-apk:
+    name: Build Android ARM64 (Release APK + Debug APK)
+    needs: prepare-version
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare-version.outputs.release_tag }}
+
+      - name: Setup Node.js LTS
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Configure preinstalled Android SDK licenses & NDK
+        run: |
+          set -euo pipefail
+          export PATH="${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools:${PATH}"
+          mkdir -p "${ANDROID_HOME}/licenses"
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee\n84831b9409646a918e30573bab4c9c91346d8abd\nd56f5187479451eabf01fb78af6dfcb131a6481e\n" > "${ANDROID_HOME}/licenses/android-sdk-license"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "${GITHUB_ENV}"
+          echo "ANDROID_NDK_ROOT=${ANDROID_HOME}/ndk/26.3.11579264" >> "${GITHUB_ENV}"
+          echo "${ANDROID_HOME}/cmdline-tools/latest/bin" >> "${GITHUB_PATH}"
+          echo "${ANDROID_HOME}/platform-tools" >> "${GITHUB_PATH}"
+
+      - name: Install Rust stable + Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install Linux desktop headers required by Tauri CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf xdg-utils
+
+      - name: Setup Gradle CLI matching wrapper version (8.7)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Install frontend dependencies & Tauri CLI v2
+        run: |
+          npm ci
+          npm install --no-save @tauri-apps/cli@^2
+
+      - name: Initialize Android project & configure manifest + Robolectric mirror
+        run: |
+          set -euo pipefail
+          if [ ! -d "src-tauri/gen/android" ]; then
+            npx tauri android init --ci
+          fi
+
+          # Sync gradle-wrapper.properties if generated with a different version
+          WRAPPER_PROPS="src-tauri/gen/android/gradle/wrapper/gradle-wrapper.properties"
+          if [ -f "${WRAPPER_PROPS}" ]; then
+            sed -i 's|gradle-.*-bin.zip|gradle-8.7-bin.zip|g' "${WRAPPER_PROPS}"
+          fi
+
+          # Add USB OTG Host, BLE/MIDI, and audio settings permissions
+          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
+          if [ -f "${MANIFEST}" ] && ! grep -q "android.hardware.usb.host" "${MANIFEST}"; then
+            sed -i 's|<application|<uses-feature android:name="android.hardware.usb.host" android:required="false" />\n    <uses-feature android:name="android.software.midi" android:required="false" />\n    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />\n    <application|' "${MANIFEST}"
+          fi
+
+          # Inject Robolectric dependency mirror into app/build.gradle.kts
+          APP_GRADLE="src-tauri/gen/android/app/build.gradle.kts"
+          if [ -f "${APP_GRADLE}" ] && ! grep -q "robolectric.dependency.repo.url" "${APP_GRADLE}"; then
+            cat >> "${APP_GRADLE}" << 'EOF'
+
+          android {
+              testOptions {
+                  unitTests.all {
+                      it.systemProperty("robolectric.dependency.repo.url", "https://maven-central.storage-download.googleapis.com/maven2")
+                  }
+              }
+          }
+          EOF
+          fi
+
+      - name: Prepare Keystore Signing (Secrets or Fallback my-upload-key.jks + debug.keystore)
+        id: signing
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEY_DIR="src-tauri/gen/android/app"
+          mkdir -p "${KEY_DIR}" "${HOME}/.android"
+
+          # Ensure debug.keystore always exists
+          if [ ! -f "${HOME}/.android/debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore "${HOME}/.android/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+
+          if [ -n "${SIGNING_KEYSTORE_BASE64}" ] && [ -n "${SIGNING_STORE_PASSWORD}" ] && [ -n "${SIGNING_KEY_PASSWORD}" ]; then
+            echo "${SIGNING_KEYSTORE_BASE64}" | base64 --decode > "${KEY_DIR}/release-upload-key.jks"
+            KEYSTORE_FILE="${KEY_DIR}/release-upload-key.jks"
+            STORE_PASS="${SIGNING_STORE_PASSWORD}"
+            KEY_PASS="${SIGNING_KEY_PASSWORD}"
+            KEY_ALIAS="upload"
+            echo "signing_mode=production_secret" >> "${GITHUB_OUTPUT}"
+            echo "Using production signing keystore from GitHub Secrets."
+          else
+            echo "::warning::Signing secrets missing — generating fallback my-upload-key.jks (NOT a production signing identity)."
+            keytool -genkeypair -v \
+              -keystore "${KEY_DIR}/my-upload-key.jks" \
+              -storepass gendevfallback -keypass gendevfallback \
+              -alias myuploadkey -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=GENDEV Fallback,OU=CI,O=GENDEV,L=Jakarta,S=JK,C=ID"
+            KEYSTORE_FILE="${KEY_DIR}/my-upload-key.jks"
+            STORE_PASS="gendevfallback"
+            KEY_PASS="gendevfallback"
+            KEY_ALIAS="myuploadkey"
+            echo "signing_mode=fallback_generated" >> "${GITHUB_OUTPUT}"
+          fi
+
+          echo "KEYSTORE_PATH=${GITHUB_WORKSPACE}/${KEYSTORE_FILE}" >> "${GITHUB_ENV}"
+          echo "STORE_PASS=${STORE_PASS}" >> "${GITHUB_ENV}"
+          echo "KEY_PASS=${KEY_PASS}" >> "${GITHUB_ENV}"
+          echo "KEY_ALIAS=${KEY_ALIAS}" >> "${GITHUB_ENV}"
+
+          cat > "src-tauri/gen/android/keystore.properties" << EOF
+          password=${STORE_PASS}
+          keyAlias=${KEY_ALIAS}
+          storeFile=${GITHUB_WORKSPACE}/${KEYSTORE_FILE}
+          EOF
+
+      - name: Build Android Release APK & Debug APK (Gradle CLI --no-daemon)
+        run: |
+          set -euo pipefail
+          # Compile Rust cdylib + bundle frontend into Android jniLibs via Tauri CLI
+          npx tauri android build --apk --target aarch64 --debug
+          npx tauri android build --apk --target aarch64
+
+          # If Gradle CLI is invoked directly (without relying on absent gradlew wrapper)
+          if [ ! -f "src-tauri/gen/android/gradlew" ] || [ ! -f "src-tauri/gen/android/gradle/wrapper/gradle-wrapper.jar" ]; then
+            (cd src-tauri/gen/android && gradle assembleUniversalDebug assembleUniversalRelease --no-daemon)
+          fi
+
+      - name: Sign Release APK, package artifacts & generate SHA-256 checksums
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.prepare-version.outputs.release_tag }}"
+          mkdir -p release-android
+
+          RAW_DEBUG="$(find src-tauri/gen/android/app/build/outputs/apk -path "*debug*" -name "*.apk" | head -n 1 || true)"
+          RAW_RELEASE="$(find src-tauri/gen/android/app/build/outputs/apk -path "*release*" -name "*.apk" | head -n 1 || true)"
+
+          if [ -z "${RAW_DEBUG}" ] || [ ! -f "${RAW_DEBUG}" ]; then
+            echo "Debug APK not found!" >&2
+            exit 1
+          fi
+          if [ -z "${RAW_RELEASE}" ] || [ ! -f "${RAW_RELEASE}" ]; then
+            echo "Release APK not found!" >&2
+            exit 1
+          fi
+
+          OUT_DEBUG="release-android/GENDEV-Worship-Arranger-${TAG}-android-arm64-debug.apk"
+          OUT_RELEASE="release-android/GENDEV-Worship-Arranger-${TAG}-android-arm64-release.apk"
+
+          cp "${RAW_DEBUG}" "${OUT_DEBUG}"
+          cp "${RAW_RELEASE}" "${OUT_RELEASE}"
+
+          # Ensure Release APK is properly signed using apksigner from build-tools
+          APKSIGNER="${ANDROID_HOME}/build-tools/34.0.0/apksigner"
+          if [ -x "${APKSIGNER}" ]; then
+            "${APKSIGNER}" sign \
+              --ks "${KEYSTORE_PATH}" \
+              --ks-key-alias "${KEY_ALIAS}" \
+              --ks-pass "pass:${STORE_PASS}" \
+              --key-pass "pass:${KEY_PASS}" \
+              "${OUT_RELEASE}"
+            "${APKSIGNER}" verify "${OUT_RELEASE}"
+          fi
+
+          (cd release-android && sha256sum "$(basename "${OUT_DEBUG}")" > "$(basename "${OUT_DEBUG}").sha256")
+          (cd release-android && sha256sum "$(basename "${OUT_RELEASE}")" > "$(basename "${OUT_RELEASE}").sha256")
+          ls -lh release-android
+
+      - name: Upload Android APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: GENDEV-Android-APK-${{ needs.prepare-version.outputs.release_tag }}
+          path: release-android/*
+          if-no-files-found: error
+
+      - name: Publish Android APK artifacts to GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ needs.prepare-version.outputs.release_tag }}
+          name: "GENDEV Worship Arranger ${{ needs.prepare-version.outputs.release_tag }}"
+          body: |
+            ${{ needs.prepare-version.outputs.release_notes }}
+            - **Android Signing Mode**: `${{ steps.signing.outputs.signing_mode }}` *(fallback `my-upload-key.jks` is generated only when GitHub Secrets are absent and is not a production identity)*
+          draft: false
+          prerelease: false
+          files: release-android/*

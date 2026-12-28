@@ -1,0 +1,6 @@
+{
+  "name": "GENDEV Worship Arranger",
+  "description": "A professional worship arranger workstation with live chord recognition, Yamaha .STY binary inspection, Smart ACMP accompaniment, Web MIDI input, lyrics & chord anchoring, and a music-theory Melody Studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
