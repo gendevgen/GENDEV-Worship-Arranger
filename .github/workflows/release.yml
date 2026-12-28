@@ -335,18 +335,22 @@ jobs:
           set -euo pipefail
           CSDK="${{ steps.android_init.outputs.compile_sdk }}"
           BTOOLS="${{ steps.android_init.outputs.build_tools }}"
-          PACKAGES=""
           if [ -n "${CSDK}" ] && [ ! -d "${ANDROID_HOME}/platforms/android-${CSDK}" ]; then
-            PACKAGES="${PACKAGES} platforms;android-${CSDK}"
+            echo "Attempting to install platforms;android-${CSDK}..."
+            yes | "${SDKMANAGER}" "platforms;android-${CSDK}" || {
+              echo "::warning::platforms;android-${CSDK} not found in sdkmanager — re-running ci-patch-android.mjs to clamp to highest installed API."
+              node scripts/ci-patch-android.mjs
+            }
           fi
           if [ -n "${BTOOLS}" ] && [ ! -d "${ANDROID_HOME}/build-tools/${BTOOLS}" ]; then
-            PACKAGES="${PACKAGES} build-tools;${BTOOLS}"
+            echo "Attempting to install build-tools;${BTOOLS}..."
+            yes | "${SDKMANAGER}" "build-tools;${BTOOLS}" || {
+              echo "::warning::build-tools;${BTOOLS} not found in sdkmanager — re-running ci-patch-android.mjs to clamp."
+              node scripts/ci-patch-android.mjs
+            }
           fi
-          if [ -n "${PACKAGES}" ]; then
-            echo "Installing missing SDK packages requested by Tauri template:${PACKAGES}"
-            yes | "${SDKMANAGER}" --licenses >/dev/null 2>&1 || true
-            "${SDKMANAGER}" ${PACKAGES}
-          fi
+          echo "Available Android platforms:"
+          ls -1 "${ANDROID_HOME}/platforms" || true
 
       - name: Setup Gradle CLI matching gradle-wrapper.properties
         uses: gradle/actions/setup-gradle@v4
